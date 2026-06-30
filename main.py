@@ -8,7 +8,7 @@ from extractor import ExtractionConfig, extract_and_save
 from io_utils import list_images, load_image
 from viewer import draw_quads, show_image
 
-DEFAULT_INPUT = Path("assets/test_scan.jpg")
+DEFAULT_INPUT = Path("assets")
 DEFAULT_EXTRACTION = ExtractionConfig()
 
 
@@ -21,7 +21,7 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         default=DEFAULT_INPUT,
-        help=f"Plik skanu lub folder z obrazami (domyślnie: {DEFAULT_INPUT})",
+        help=f"Plik skanu lub folder z obrazami (domyślnie: cały folder {DEFAULT_INPUT}/)",
     )
     parser.add_argument(
         "-o",
