@@ -39,14 +39,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-area",
         type=float,
-        default=0.02,
-        help="Minimalny udział powierzchni zdjęcia względem skanu (domyślnie: 0.02 = 2%%)",
+        default=0.015,
+        help="Minimalny udział powierzchni zdjęcia względem skanu (domyślnie: 0.015 = 1.5%%)",
     )
     parser.add_argument(
         "--margin",
         type=int,
         default=DEFAULT_EXTRACTION.margin,
-        help=f"Margines wokół zdjęcia w pikselach (domyślnie: {DEFAULT_EXTRACTION.margin})",
+        help=f"Biała obwódka wokół wyniku w pikselach (domyślnie: {DEFAULT_EXTRACTION.margin})",
+    )
+    parser.add_argument(
+        "--crop-margin",
+        type=int,
+        default=DEFAULT_EXTRACTION.crop_margin,
+        help=(
+            f"Zapas od wykrytej krawędzi przed wycięciem w pikselach "
+            f"(domyślnie: {DEFAULT_EXTRACTION.crop_margin})"
+        ),
     )
     parser.add_argument(
         "--trim",
@@ -97,6 +106,7 @@ def main():
         trim_border=args.trim,
         white_threshold=args.white_threshold,
         margin=args.margin,
+        crop_margin=args.crop_margin,
     )
 
     images = list_images(args.input)

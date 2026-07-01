@@ -3,7 +3,6 @@ import numpy as np
 
 
 def order_corners(points: np.ndarray) -> np.ndarray:
-    """Uporządkuj 4 punkty: lewy-góra, prawy-góra, prawy-dół, lewy-dół."""
     pts = np.array(points, dtype=np.float32).reshape(4, 2)
     sums = pts.sum(axis=1)
     diffs = np.diff(pts, axis=1).reshape(-1)
@@ -17,17 +16,53 @@ def order_corners(points: np.ndarray) -> np.ndarray:
 
 
 def expand_quad(corners: np.ndarray, margin: float) -> np.ndarray:
-    """Powiększ czworokąt równomiernie od środka (bez przycinania do krawędzi obrazu)."""
     ordered = order_corners(corners)
-    center = ordered.mean(axis=0)
-    distances = np.linalg.norm(ordered - center, axis=1)
-    avg_distance = distances.mean()
-
-    if avg_distance < 1e-6:
+    if margin <= 0:
         return ordered
 
-    scale = (avg_distance + margin) / avg_distance
-    return (center + (ordered - center) * scale).astype(np.float32)
+    expanded = ordered.copy()
+    for index in range(4):
+        previous = ordered[(index - 1) % 4]
+        current = ordered[index]
+        nxt = ordered[(index + 1) % 4]
+
+        edge_a = current - previous
+        edge_b = nxt - current
+        edge_a = edge_a / (np.linalg.norm(edge_a) + 1e-9)
+        edge_b = edge_b / (np.linalg.norm(edge_b) + 1e-9)
+
+        normal_a = np.array([edge_a[1], -edge_a[0]])
+        normal_b = np.array([edge_b[1], -edge_b[0]])
+        outward = normal_a + normal_b
+        outward_norm = np.linalg.norm(outward)
+        if outward_norm < 1e-6:
+            outward = normal_a
+            outward_norm = np.linalg.norm(outward)
+        outward = outward / outward_norm
+
+        cos_half = np.clip(np.dot(normal_a, outward), 0.1, 1.0)
+        expanded[index] = current + outward * (margin / cos_half)
+
+    return expanded.astype(np.float32)
+
+
+def _source_padding(corners: np.ndarray, crop_margin: int) -> int:
+    if crop_margin <= 0:
+        return 0
+
+    ordered = order_corners(corners)
+    width, height = quad_output_size(ordered)
+    _, (_, _), angle = cv2.minAreaRect(ordered)
+    if width < height:
+        angle += 90.0
+
+    tilt = abs(angle) % 90.0
+    if tilt > 45.0:
+        tilt = 90.0 - tilt
+
+    max_dim = max(width, height)
+    rotation_extra = int(max_dim * np.sin(np.radians(tilt)) * 0.5)
+    return crop_margin + rotation_extra
 
 
 def pad_image(image: np.ndarray, padding: int) -> np.ndarray:
@@ -45,7 +80,6 @@ def pad_image(image: np.ndarray, padding: int) -> np.ndarray:
 
 
 def add_uniform_margin(image: np.ndarray, margin: int) -> np.ndarray:
-    """Dodaj równy biały margines ze wszystkich stron wyniku."""
     if margin <= 0:
         return image
     return pad_image(image, margin)
@@ -81,7 +115,6 @@ def quad_output_size(corners: np.ndarray) -> tuple[int, int]:
 
 
 def affine_rectify(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
-    """Prostuj zdjęcie przez rotację i wycięcie, bez obcinania przy krawędziach skanu."""
     ordered = order_corners(corners)
     center, (width, height), angle = cv2.minAreaRect(ordered)
 
@@ -132,23 +165,24 @@ def perspective_warp(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
     )
 
 
-def rectify_photo(image: np.ndarray, corners: np.ndarray, margin: int = 0) -> np.ndarray:
-    """
-    Wyprostuj zdjęcie z równym marginesem:
-    - padding obrazu źródłowego (żeby rotacja nie obcinała krawędzi),
-    - powiększenie czworokąta,
-    - równy margines na wyniku.
-    """
-    pad = max(margin, 0)
-    padded = pad_image(image, pad)
-    adjusted = expand_quad(corners, margin) + pad
+def rectify_photo(
+    image: np.ndarray,
+    corners: np.ndarray,
+    margin: int = 0,
+    crop_margin: int = 0,
+) -> np.ndarray:
+    border = max(margin, 0)
+    crop = max(crop_margin, 0)
+    source_pad = _source_padding(corners, crop)
+    padded = pad_image(image, source_pad)
+    adjusted = expand_quad(corners, crop) + source_pad
 
     if needs_perspective_correction(adjusted):
         result = perspective_warp(padded, adjusted)
     else:
         result = affine_rectify(padded, adjusted)
 
-    return add_uniform_margin(result, margin)
+    return add_uniform_margin(result, border)
 
 
 def trim_white_border(
@@ -156,7 +190,6 @@ def trim_white_border(
     threshold: int = 240,
     margin: int = 12,
 ) -> np.ndarray:
-    """Opcjonalne delikatne przycięcie białej obwódki wokół treści."""
     if image.ndim == 2:
         gray = image
     else:
@@ -181,7 +214,6 @@ def trim_white_border(
 
 
 def sort_quads_reading_order(quads: list[np.ndarray]) -> list[np.ndarray]:
-    """Sortuj zdjęcia: góra→dół, w wierszu lewo→prawo."""
     if len(quads) <= 1:
         return quads
 

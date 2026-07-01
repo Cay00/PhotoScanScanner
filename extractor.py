@@ -11,8 +11,9 @@ from io_utils import save_image
 class ExtractionConfig:
     trim_border: bool = False
     white_threshold: int = 235
-    trim_margin: int = 12
-    margin: int = 50 # 25 default
+    trim_margin: int = 0
+    margin: int = 0
+    crop_margin: int = 100
 
 
 def extract_photo(
@@ -21,7 +22,12 @@ def extract_photo(
     config: ExtractionConfig | None = None,
 ) -> np.ndarray:
     config = config or ExtractionConfig()
-    warped = rectify_photo(image, corners, margin=config.margin)
+    warped = rectify_photo(
+        image,
+        corners,
+        margin=config.margin,
+        crop_margin=config.crop_margin,
+    )
 
     if config.trim_border:
         return trim_white_border(warped, config.white_threshold, config.trim_margin)

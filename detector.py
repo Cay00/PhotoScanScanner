@@ -10,11 +10,12 @@ from viewer import show_image
 @dataclass
 class DetectionConfig:
     white_threshold: int = 235
-    min_area_ratio: float = 0.02
+    min_area_ratio: float = 0.015
     max_area_ratio: float = 0.38
     max_detection_size: int = 2000
-    morph_kernel_size: int = 15
+    morph_kernel_size: int = 9
     approx_epsilon_ratio: float = 0.02
+    gap_ratio_threshold: float = 0.25
     debug: bool = False
 
 
@@ -45,10 +46,8 @@ def _strengthen_mask(mask: np.ndarray, kernel_size: int) -> np.ndarray:
 def _try_split_merged_contour(
     contour: np.ndarray,
     mask: np.ndarray,
-    image_area: float,
     min_area: float,
 ) -> list[np.ndarray]:
-    """Spróbuj rozdzielić zlepione zdjęcia przez erozję mostków."""
     split_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     contour_mask = np.zeros_like(mask)
     cv2.drawContours(contour_mask, [contour], -1, 255, thickness=cv2.FILLED)
@@ -61,6 +60,97 @@ def _try_split_merged_contour(
         return valid
 
     return [contour]
+
+
+def _try_split_by_gap(
+    contour: np.ndarray,
+    content_mask: np.ndarray,
+    min_area: float,
+    gap_ratio_threshold: float,
+    edge_margin_ratio: float = 0.15,
+) -> list[np.ndarray]:
+    x, y, width, height = cv2.boundingRect(contour)
+    roi = content_mask[y : y + height, x : x + width].copy()
+    contour_only = np.zeros((height, width), dtype=np.uint8)
+    cv2.drawContours(contour_only, [contour - [x, y]], -1, 255, thickness=cv2.FILLED)
+    roi[contour_only == 0] = 0
+
+    best_split: list[np.ndarray] | None = None
+    best_ratio = gap_ratio_threshold
+
+    for axis in ("vertical", "horizontal"):
+        if axis == "vertical":
+            projection = np.sum(roi > 0, axis=0).astype(float)
+            size = width
+        else:
+            projection = np.sum(roi > 0, axis=1).astype(float)
+            size = height
+
+        margin = int(size * edge_margin_ratio)
+        if size - 2 * margin < 10:
+            continue
+
+        valley = margin + int(np.argmin(projection[margin : size - margin]))
+        ratio = projection[valley] / max(projection.max(), 1.0)
+        if ratio >= gap_ratio_threshold:
+            continue
+
+        left = roi.copy()
+        right = roi.copy()
+        if axis == "vertical":
+            left[:, valley:] = 0
+            right[:, :valley] = 0
+        else:
+            left[valley:, :] = 0
+            right[:valley, :] = 0
+
+        parts: list[np.ndarray] = []
+        for part_mask in (left, right):
+            sub_contours, _ = cv2.findContours(
+                part_mask,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE,
+            )
+            if not sub_contours:
+                break
+            largest = max(sub_contours, key=cv2.contourArea)
+            parts.append(largest + [x, y])
+
+        if len(parts) == 2 and all(cv2.contourArea(part) >= min_area for part in parts):
+            if ratio < best_ratio:
+                best_ratio = ratio
+                best_split = parts
+
+    if best_split is not None:
+        return best_split
+
+    return [contour]
+
+
+def _resolve_contour(
+    contour: np.ndarray,
+    content_mask: np.ndarray,
+    strengthened_mask: np.ndarray,
+    min_area: float,
+    max_area: float,
+    gap_ratio_threshold: float,
+) -> list[np.ndarray]:
+    area = cv2.contourArea(contour)
+    if area < min_area:
+        return []
+
+    parts = [contour]
+    if area > max_area:
+        erosion_parts = _try_split_merged_contour(contour, strengthened_mask, min_area)
+        if len(erosion_parts) >= 2:
+            parts = erosion_parts
+
+    resolved: list[np.ndarray] = []
+    for part in parts:
+        gap_parts = _try_split_by_gap(part, content_mask, min_area, gap_ratio_threshold)
+        resolved.extend(gap_parts)
+
+    return resolved
 
 
 def _contour_to_quad(contour: np.ndarray, epsilon_ratio: float) -> np.ndarray | None:
@@ -89,9 +179,6 @@ def _scale_quad(quad: np.ndarray, scale: float) -> np.ndarray:
 
 
 def detect_photos(image: np.ndarray, config: DetectionConfig | None = None) -> list[np.ndarray]:
-    """
-    Wykryj zdjęcia na skanie. Zwraca listę czworokątów (4 punkty x,y w pikselach oryginału).
-    """
     config = config or DetectionConfig()
     working, scale = _downscale_for_detection(image, config.max_detection_size)
 
@@ -110,16 +197,16 @@ def detect_photos(image: np.ndarray, config: DetectionConfig | None = None) -> l
 
     candidate_contours: list[np.ndarray] = []
     for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < min_area:
-            continue
-
-        if area > max_area:
-            candidate_contours.extend(
-                _try_split_merged_contour(contour, strengthened, image_area, min_area)
+        candidate_contours.extend(
+            _resolve_contour(
+                contour,
+                mask,
+                strengthened,
+                min_area,
+                max_area,
+                config.gap_ratio_threshold,
             )
-        else:
-            candidate_contours.append(contour)
+        )
 
     quads: list[np.ndarray] = []
     for contour in candidate_contours:
