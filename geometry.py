@@ -15,39 +15,16 @@ def order_corners(points: np.ndarray) -> np.ndarray:
     return ordered
 
 
-def expand_quad(corners: np.ndarray, margin: float) -> np.ndarray:
-    ordered = order_corners(corners)
-    if margin <= 0:
-        return ordered
-
-    expanded = ordered.copy()
-    for index in range(4):
-        previous = ordered[(index - 1) % 4]
-        current = ordered[index]
-        nxt = ordered[(index + 1) % 4]
-
-        edge_a = current - previous
-        edge_b = nxt - current
-        edge_a = edge_a / (np.linalg.norm(edge_a) + 1e-9)
-        edge_b = edge_b / (np.linalg.norm(edge_b) + 1e-9)
-
-        normal_a = np.array([edge_a[1], -edge_a[0]])
-        normal_b = np.array([edge_b[1], -edge_b[0]])
-        outward = normal_a + normal_b
-        outward_norm = np.linalg.norm(outward)
-        if outward_norm < 1e-6:
-            outward = normal_a
-            outward_norm = np.linalg.norm(outward)
-        outward = outward / outward_norm
-
-        cos_half = np.clip(np.dot(normal_a, outward), 0.1, 1.0)
-        expanded[index] = current + outward * (margin / cos_half)
-
-    return expanded.astype(np.float32)
+def _normalize_crop_margin(crop_margin: int | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(crop_margin, tuple):
+        return max(int(crop_margin[0]), 0), max(int(crop_margin[1]), 0)
+    margin = max(int(crop_margin), 0)
+    return margin, margin
 
 
 def _source_padding(corners: np.ndarray, crop_margin: int) -> int:
-    if crop_margin <= 0:
+    margin_x, margin_y = _normalize_crop_margin(crop_margin)
+    if margin_x <= 0 and margin_y <= 0:
         return 0
 
     ordered = order_corners(corners)
@@ -62,7 +39,7 @@ def _source_padding(corners: np.ndarray, crop_margin: int) -> int:
 
     max_dim = max(width, height)
     rotation_extra = int(max_dim * np.sin(np.radians(tilt)) * 0.5)
-    return crop_margin + rotation_extra
+    return max(margin_x, margin_y) + rotation_extra
 
 
 def pad_image(image: np.ndarray, padding: int) -> np.ndarray:
@@ -85,25 +62,6 @@ def add_uniform_margin(image: np.ndarray, margin: int) -> np.ndarray:
     return pad_image(image, margin)
 
 
-def _corner_angles(ordered: np.ndarray) -> np.ndarray:
-    angles = []
-    for index in range(4):
-        previous = ordered[index]
-        current = ordered[(index + 1) % 4]
-        nxt = ordered[(index + 2) % 4]
-        vector_a = previous - current
-        vector_b = nxt - current
-        cosine = np.dot(vector_a, vector_b) / (np.linalg.norm(vector_a) * np.linalg.norm(vector_b))
-        angles.append(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))))
-    return np.array(angles)
-
-
-def needs_perspective_correction(corners: np.ndarray, angle_tolerance: float = 12.0) -> bool:
-    ordered = order_corners(corners)
-    angles = _corner_angles(ordered)
-    return np.any(np.abs(angles - 90.0) > angle_tolerance)
-
-
 def quad_output_size(corners: np.ndarray) -> tuple[int, int]:
     width_top = np.linalg.norm(corners[1] - corners[0])
     width_bottom = np.linalg.norm(corners[2] - corners[3])
@@ -114,7 +72,11 @@ def quad_output_size(corners: np.ndarray) -> tuple[int, int]:
     return max(width, 1), max(height, 1)
 
 
-def affine_rectify(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
+def affine_rectify(
+    image: np.ndarray,
+    corners: np.ndarray,
+    crop_margin: int | tuple[int, int] = 0,
+) -> np.ndarray:
     ordered = order_corners(corners)
     center, (width, height), angle = cv2.minAreaRect(ordered)
 
@@ -122,8 +84,9 @@ def affine_rectify(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
         width, height = height, width
         angle += 90.0
 
-    width = max(int(width), 1)
-    height = max(int(height), 1)
+    margin_x, margin_y = _normalize_crop_margin(crop_margin)
+    width = max(int(round(width + 2 * margin_x)), 1)
+    height = max(int(round(height + 2 * margin_y)), 1)
 
     matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
     cosine = abs(matrix[0, 0])
@@ -146,42 +109,18 @@ def affine_rectify(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
     return cv2.getRectSubPix(rotated, (width, height), new_center)
 
 
-def perspective_warp(image: np.ndarray, corners: np.ndarray) -> np.ndarray:
-    ordered = order_corners(corners)
-    width, height = quad_output_size(ordered)
-
-    destination = np.array(
-        [[0, 0], [width, 0], [width, height], [0, height]],
-        dtype=np.float32,
-    )
-    matrix = cv2.getPerspectiveTransform(ordered, destination)
-    return cv2.warpPerspective(
-        image,
-        matrix,
-        (width, height),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(255, 255, 255),
-    )
-
-
 def rectify_photo(
     image: np.ndarray,
     corners: np.ndarray,
     margin: int = 0,
-    crop_margin: int = 0,
+    crop_margin: int | tuple[int, int] = 0,
 ) -> np.ndarray:
     border = max(margin, 0)
-    crop = max(crop_margin, 0)
+    crop = _normalize_crop_margin(crop_margin)
     source_pad = _source_padding(corners, crop)
     padded = pad_image(image, source_pad)
-    adjusted = expand_quad(corners, crop) + source_pad
-
-    if needs_perspective_correction(adjusted):
-        result = perspective_warp(padded, adjusted)
-    else:
-        result = affine_rectify(padded, adjusted)
-
+    adjusted = corners + source_pad
+    result = affine_rectify(padded, adjusted, crop_margin=crop)
     return add_uniform_margin(result, border)
 
 

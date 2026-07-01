@@ -4,8 +4,9 @@ from pathlib import Path
 import cv2
 
 from detector import DetectionConfig, detect_photos
-from extractor import ExtractionConfig, extract_and_save
+from extractor import ExtractionConfig, PhotoRegion, extract_and_save
 from io_utils import list_images, load_image
+from review_editor import review_detected_regions
 from viewer import draw_quads, show_image
 
 DEFAULT_INPUT = Path("assets")
@@ -67,6 +68,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Pokaż kroki detekcji i podgląd wykrytych ramek",
     )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Pomin edytor podgladu i automatycznie przytnij wszystkie skany",
+    )
     return parser.parse_args()
 
 
@@ -76,22 +82,36 @@ def process_scan(
     detection_config: DetectionConfig,
     extraction_config: ExtractionConfig,
     debug: bool,
-) -> int:
+    review: bool,
+) -> tuple[int, bool]:
     image = load_image(input_path)
-    quads = detect_photos(image, detection_config)
+    regions = [PhotoRegion(corners=quad) for quad in detect_photos(image, detection_config)]
 
-    if not quads:
+    if not regions:
         print(f"  Brak wykrytych zdjęć: {input_path.name}")
-        return 0
+        return 0, False
 
-    saved = extract_and_save(image, quads, output_dir, input_path.stem, extraction_config)
+    auto_all_remaining = False
+    if review:
+        for region in regions:
+            region.crop_margin_x = extraction_config.crop_margin
+            region.crop_margin_y = extraction_config.crop_margin
+
+        review_result = review_detected_regions(image, regions, input_path.name)
+        if review_result.regions is None:
+            print(f"  Pominieto skan po anulowaniu: {input_path.name}")
+            return 0, False
+        regions = review_result.regions
+        auto_all_remaining = review_result.auto_all_remaining
+
+    saved = extract_and_save(image, regions, output_dir, input_path.stem, extraction_config)
     print(f"  {input_path.name}: zapisano {len(saved)} zdjęć")
 
     if debug:
-        preview = draw_quads(image, quads)
+        preview = draw_quads(image, [region.corners for region in regions])
         show_image(f"Wykryte zdjęcia: {input_path.name}", preview)
 
-    return len(saved)
+    return len(saved), auto_all_remaining
 
 
 def main():
@@ -113,14 +133,20 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
 
     total = 0
+    review = not args.auto
     for image_path in images:
-        total += process_scan(
+        saved, auto_all = process_scan(
             image_path,
             args.output,
             detection_config,
             extraction_config,
             args.debug,
+            review,
         )
+        total += saved
+        if auto_all:
+            review = False
+            print("  Kolejne skany beda przycinane automatycznie.")
 
     if args.debug:
         cv2.destroyAllWindows()

@@ -153,22 +153,9 @@ def _resolve_contour(
     return resolved
 
 
-def _contour_to_quad(contour: np.ndarray, epsilon_ratio: float) -> np.ndarray | None:
+def _contour_to_quad(contour: np.ndarray, _epsilon_ratio: float) -> np.ndarray | None:
     rect = cv2.minAreaRect(contour)
     quad = cv2.boxPoints(rect).astype(np.float32)
-
-    hull = cv2.convexHull(contour)
-    perimeter = cv2.arcLength(hull, True)
-    epsilon = epsilon_ratio * perimeter
-    approx = cv2.approxPolyDP(hull, epsilon, True)
-
-    if len(approx) == 4:
-        approx_quad = approx.reshape(4, 2).astype(np.float32)
-        approx_area = cv2.contourArea(approx_quad)
-        rect_area = rect[1][0] * rect[1][1]
-        if rect_area > 0 and 0.85 <= approx_area / rect_area <= 1.15:
-            return approx_quad
-
     return quad
 
 
