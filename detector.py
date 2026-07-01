@@ -14,7 +14,6 @@ class DetectionConfig:
     max_area_ratio: float = 0.38
     max_detection_size: int = 2000
     morph_kernel_size: int = 9
-    approx_epsilon_ratio: float = 0.02
     gap_ratio_threshold: float = 0.25
     debug: bool = False
 
@@ -153,7 +152,7 @@ def _resolve_contour(
     return resolved
 
 
-def _contour_to_quad(contour: np.ndarray, _epsilon_ratio: float) -> np.ndarray | None:
+def _contour_to_quad(contour: np.ndarray) -> np.ndarray | None:
     rect = cv2.minAreaRect(contour)
     quad = cv2.boxPoints(rect).astype(np.float32)
     return quad
@@ -200,7 +199,7 @@ def detect_photos(image: np.ndarray, config: DetectionConfig | None = None) -> l
         if cv2.contourArea(contour) < min_area:
             continue
 
-        quad = _contour_to_quad(contour, config.approx_epsilon_ratio)
+        quad = _contour_to_quad(contour)
         if quad is None:
             continue
 

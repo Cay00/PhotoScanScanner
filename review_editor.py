@@ -139,7 +139,6 @@ class ScanReviewEditor:
         self._initial_regions = _clone_regions(normalized_regions)
         self.result: ReviewResult | None = None
         self.status_var = tk.StringVar()
-        self.zoom_var = tk.DoubleVar(value=100.0)
         self.margin_x_var = tk.IntVar(value=default_crop_margin)
         self.margin_y_var = tk.IntVar(value=default_crop_margin)
         self._drag_mode: str | None = None
@@ -410,7 +409,6 @@ class ScanReviewEditor:
             image_y = None
 
         self.state.zoom = new_zoom
-        self.zoom_var.set(new_zoom * 100.0)
         self._render()
 
         if image_x is not None and image_y is not None:
@@ -454,9 +452,6 @@ class ScanReviewEditor:
         region = self.state.regions[self.state.selected_index]
         region.crop_margin_y = int(float(value))
         self._render()
-
-    def _on_zoom_change(self, value: str) -> None:
-        self._set_zoom(float(value) / 100.0)
 
     def _reset_zoom(self) -> None:
         self._set_zoom(1.0)

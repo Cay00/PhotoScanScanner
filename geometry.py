@@ -153,16 +153,25 @@ def trim_white_border(
 
 
 def sort_quads_reading_order(quads: list[np.ndarray]) -> list[np.ndarray]:
+    """Sortuje zdjęcia jak przy czytaniu: rząd po rzędzie (góra-dół), a w rzędzie od lewej do prawej."""
     if len(quads) <= 1:
         return quads
 
     centroids = np.array([quad.mean(axis=0) for quad in quads])
-    median_y = np.median(centroids[:, 1])
     row_threshold = max(50.0, (centroids[:, 1].max() - centroids[:, 1].min()) * 0.15)
 
-    def sort_key(index: int) -> tuple[float, float]:
-        y, x = centroids[index]
-        return (0 if y < median_y else 1, x)
+    order_by_y = sorted(range(len(quads)), key=lambda index: centroids[index, 1])
 
-    order = sorted(range(len(quads)), key=sort_key)
+    rows: list[list[int]] = [[order_by_y[0]]]
+    for index in order_by_y[1:]:
+        previous_index = rows[-1][-1]
+        if centroids[index, 1] - centroids[previous_index, 1] <= row_threshold:
+            rows[-1].append(index)
+        else:
+            rows.append([index])
+
+    order: list[int] = []
+    for row in rows:
+        order.extend(sorted(row, key=lambda index: centroids[index, 0]))
+
     return [quads[index] for index in order]
