@@ -2,12 +2,30 @@ from __future__ import annotations
 
 import tkinter as tk
 from dataclasses import dataclass
+from tkinter import ttk
 
 import cv2
 import numpy as np
 
 from extractor import PhotoRegion
-from geometry import order_corners
+from geometry import order_corners, rectify_photo
+
+THEME = {
+    "bg": "#1e1e1e",
+    "panel": "#252526",
+    "fg": "#ffffff",
+    "button": "#3c3c3c",
+    "button_active": "#4a4a4a",
+    "button_pressed": "#2d2d2d",
+    "accent": "#0078d4",
+    "selected_quad": "#00ff66",
+    "unselected_quad": "#ffaa00",
+    "margin_selected": "#00bfff",
+    "margin_unselected": "#6688aa",
+    "text_index": "#ff3333",
+}
+
+MARGIN_DEBOUNCE_MS = 75
 
 
 def _rotate_quad(quad: np.ndarray, angle_degrees: float) -> np.ndarray:
@@ -27,9 +45,6 @@ def _quad_from_rect(center: np.ndarray, width: float, height: float, angle_degre
 def _rect_params(quad: np.ndarray) -> tuple[np.ndarray, float, float, float]:
     ordered = order_corners(quad)
     center, (width, height), angle = cv2.minAreaRect(ordered)
-    if width < height:
-        width, height = height, width
-        angle += 90.0
     return np.array(center, dtype=np.float32), float(width), float(height), float(angle)
 
 
@@ -80,11 +95,10 @@ def _fit_scale(width: int, height: int, max_width: int = 1200, max_height: int =
 
 
 def _photo_image_from_bgr(image: np.ndarray) -> tk.PhotoImage:
-    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    success, encoded = cv2.imencode(".ppm", rgb)
-    if not success:
-        raise RuntimeError("Nie udało się przygotować obrazu do podglądu.")
-    return tk.PhotoImage(data=encoded.tobytes())
+    rgb = np.ascontiguousarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+    height, width = rgb.shape[:2]
+    header = f"P6 {width} {height} 255 ".encode("ascii")
+    return tk.PhotoImage(data=header + rgb.tobytes(), format="ppm")
 
 
 def _clone_region(region: PhotoRegion) -> PhotoRegion:
@@ -122,8 +136,9 @@ class ScanReviewEditor:
         self.base_scale = _fit_scale(image.shape[1], image.shape[0])
         self.photo = None
         self.root = tk.Tk()
-        self.root.title(f"Korekta obszarow: {title}")
+        self.root.title(f"Korekta obszarów: {title}")
         self.root.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._setup_theme()
 
         normalized_regions: list[PhotoRegion] = []
         for region in regions:
@@ -141,18 +156,96 @@ class ScanReviewEditor:
         self.status_var = tk.StringVar()
         self.margin_x_var = tk.IntVar(value=default_crop_margin)
         self.margin_y_var = tk.IntVar(value=default_crop_margin)
+
+        self.view_mode = "scan"
+        self._extracted_np_cache: dict[int, np.ndarray] = {}
+        self._scan_bg_cache_key: tuple | None = None
+        self._single_view_cache_key: tuple | None = None
+        self._margin_debounce_id: str | None = None
+        self._syncing_controls = False
+        self._single_display_size: tuple[int, int, float, float] = (0, 0, 0.0, 0.0)
+
         self._drag_mode: str | None = None
         self._drag_start_image: np.ndarray | None = None
 
         self._build_layout()
         self._sync_controls_from_selection()
-        self._render()
+        self._render(image=True, overlays=True)
+
+    def _setup_theme(self) -> None:
+        self.root.configure(bg=THEME["bg"])
+
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+
+        style.configure(".", background=THEME["bg"], foreground=THEME["fg"], font=("Segoe UI", 10))
+        style.configure("TFrame", background=THEME["bg"])
+        style.configure("Panel.TFrame", background=THEME["panel"])
+        style.configure("TLabel", background=THEME["bg"], foreground=THEME["fg"])
+        style.configure("Panel.TLabel", background=THEME["panel"], foreground=THEME["fg"])
+        style.configure(
+            "Heading.TLabel",
+            background=THEME["panel"],
+            foreground=THEME["fg"],
+            font=("Segoe UI", 11, "bold"),
+        )
+        style.configure(
+            "Status.TLabel",
+            background=THEME["bg"],
+            foreground=THEME["fg"],
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "TButton",
+            background=THEME["button"],
+            foreground=THEME["fg"],
+            borderwidth=1,
+            focusthickness=1,
+            focuscolor=THEME["accent"],
+            padding=(8, 4),
+        )
+        style.map(
+            "TButton",
+            background=[("active", THEME["button_active"]), ("pressed", THEME["button_pressed"])],
+            foreground=[("disabled", "#888888")],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=THEME["accent"],
+            foreground=THEME["fg"],
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", "#1a86df"), ("pressed", "#005a9e")],
+        )
+        style.configure(
+            "TScale",
+            background=THEME["panel"],
+            troughcolor=THEME["bg"],
+            bordercolor=THEME["panel"],
+            lightcolor=THEME["button"],
+            darkcolor=THEME["button"],
+        )
+        style.configure(
+            "Horizontal.TScrollbar",
+            background=THEME["panel"],
+            troughcolor=THEME["bg"],
+            bordercolor=THEME["panel"],
+            arrowcolor=THEME["fg"],
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=THEME["panel"],
+            troughcolor=THEME["bg"],
+            bordercolor=THEME["panel"],
+            arrowcolor=THEME["fg"],
+        )
 
     def _build_layout(self) -> None:
-        container = tk.Frame(self.root, padx=10, pady=10)
+        container = ttk.Frame(self.root, padding=10)
         container.pack(fill=tk.BOTH, expand=True)
 
-        canvas_frame = tk.Frame(container)
+        canvas_frame = ttk.Frame(container)
         canvas_frame.grid(row=0, column=0, rowspan=2, sticky="nsew")
 
         self.canvas = tk.Canvas(
@@ -161,15 +254,18 @@ class ScanReviewEditor:
             height=int(self.image.shape[0] * self.base_scale),
             highlightthickness=0,
             cursor="hand2",
+            bg=THEME["bg"],
+            bd=0,
         )
-        h_scroll = tk.Scrollbar(canvas_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
-        v_scroll = tk.Scrollbar(canvas_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+        h_scroll = ttk.Scrollbar(canvas_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
+        v_scroll = ttk.Scrollbar(canvas_frame, orient=tk.VERTICAL, command=self.canvas.yview)
         self.canvas.configure(xscrollcommand=h_scroll.set, yscrollcommand=v_scroll.set)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         v_scroll.grid(row=0, column=1, sticky="ns")
         h_scroll.grid(row=1, column=0, sticky="ew")
         canvas_frame.columnconfigure(0, weight=1)
         canvas_frame.rowconfigure(0, weight=1)
+
         self.canvas.bind("<Button-1>", self._on_mouse_down)
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
@@ -178,44 +274,49 @@ class ScanReviewEditor:
         self.canvas.bind("<Button-5>", lambda event: self._on_mouse_wheel_scroll(event, -1))
         self.canvas.focus_set()
 
-        controls = tk.Frame(container, padx=12)
+        controls = ttk.Frame(container, style="Panel.TFrame", padding=12)
         controls.grid(row=0, column=1, sticky="ns")
 
-        tk.Label(controls, text="Edycja zaznaczonego obszaru", font=("Segoe UI", 11, "bold")).pack(
-            anchor="w", pady=(0, 8)
-        )
-        tk.Label(
+        ttk.Label(controls, text="Nawigacja i widok", style="Heading.TLabel").pack(anchor="w", pady=(0, 4))
+
+        nav_frame = ttk.Frame(controls, style="Panel.TFrame")
+        nav_frame.pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(nav_frame, text="< Poprzednie", width=11, command=self._prev_photo).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(nav_frame, text="Następne >", width=11, command=self._next_photo).pack(side=tk.RIGHT, padx=(2, 0))
+
+        ttk.Button(
             controls,
-            text=(
-                "Kliknij obszar, aby go zaznaczyc.\n"
-                "Przeciagaj zaznaczony obszar, aby go przesunac.\n"
-                "Scroll: zoom, przeciagnij tlo: przesun widok."
-            ),
-            justify=tk.LEFT,
-        ).pack(anchor="w", pady=(0, 12))
+            text="Przełącz widok (Skan / Wycięte)",
+            width=24,
+            style="Accent.TButton",
+            command=self._toggle_view,
+        ).pack(fill=tk.X, pady=(0, 12))
 
         self.selection_var = tk.StringVar()
-        tk.Label(controls, textvariable=self.selection_var).pack(anchor="w", pady=(0, 10))
+        ttk.Label(
+            controls,
+            textvariable=self.selection_var,
+            style="Panel.TLabel",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
 
-        tk.Button(controls, text="Dopasuj widok", width=18, command=self._reset_zoom).pack(fill=tk.X, pady=(0, 12))
-
-        tk.Label(controls, text="Rozmiar obszaru").pack(anchor="w", pady=(2, 2))
-        tk.Button(controls, text="Szerzej", width=18, command=lambda: self._resize_selected(20, 0)).pack(
+        ttk.Label(controls, text="Rozmiar obszaru", style="Panel.TLabel").pack(anchor="w", pady=(2, 2))
+        ttk.Button(controls, text="Szerzej", width=24, command=lambda: self._resize_selected(20, 0)).pack(
             fill=tk.X, pady=(2, 2)
         )
-        tk.Button(controls, text="Węziej", width=18, command=lambda: self._resize_selected(-20, 0)).pack(
+        ttk.Button(controls, text="Węziej", width=24, command=lambda: self._resize_selected(-20, 0)).pack(
             fill=tk.X, pady=2
         )
-        tk.Button(controls, text="Wyzej", width=18, command=lambda: self._resize_selected(0, 20)).pack(
+        ttk.Button(controls, text="Wyżej", width=24, command=lambda: self._resize_selected(0, 20)).pack(
             fill=tk.X, pady=2
         )
-        tk.Button(controls, text="Nizej", width=18, command=lambda: self._resize_selected(0, -20)).pack(
+        ttk.Button(controls, text="Niżej", width=24, command=lambda: self._resize_selected(0, -20)).pack(
             fill=tk.X, pady=2
         )
 
-        tk.Label(controls, text="Margines wycinania").pack(anchor="w", pady=(12, 2))
-        tk.Label(controls, text="Margines X").pack(anchor="w")
-        self.margin_x_scale = tk.Scale(
+        ttk.Label(controls, text="Margines wycinania", style="Panel.TLabel").pack(anchor="w", pady=(12, 2))
+        ttk.Label(controls, text="Margines X", style="Panel.TLabel").pack(anchor="w")
+        self.margin_x_scale = ttk.Scale(
             controls,
             from_=0,
             to=150,
@@ -224,8 +325,10 @@ class ScanReviewEditor:
             command=self._on_margin_x_change,
         )
         self.margin_x_scale.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(controls, text="Margines Y").pack(anchor="w")
-        self.margin_y_scale = tk.Scale(
+        self.margin_x_scale.bind("<ButtonRelease-1>", lambda _event: self._flush_margin_render())
+
+        ttk.Label(controls, text="Margines Y", style="Panel.TLabel").pack(anchor="w")
+        self.margin_y_scale = ttk.Scale(
             controls,
             from_=0,
             to=150,
@@ -234,34 +337,47 @@ class ScanReviewEditor:
             command=self._on_margin_y_change,
         )
         self.margin_y_scale.pack(fill=tk.X, pady=(0, 2))
+        self.margin_y_scale.bind("<ButtonRelease-1>", lambda _event: self._flush_margin_render())
 
-        tk.Label(controls, text="Obrot").pack(anchor="w", pady=(12, 2))
-        tk.Button(controls, text="Obroc w lewo", width=18, command=lambda: self._rotate_selected(-3.0)).pack(
+        ttk.Label(controls, text="Obrót", style="Panel.TLabel").pack(anchor="w", pady=(12, 2))
+        ttk.Button(controls, text="Obróć w lewo", width=24, command=lambda: self._rotate_selected(-1.5)).pack(
             fill=tk.X, pady=2
         )
-        tk.Button(controls, text="Obroc w prawo", width=18, command=lambda: self._rotate_selected(3.0)).pack(
+        ttk.Button(controls, text="Obróć w prawo", width=24, command=lambda: self._rotate_selected(1.5)).pack(
             fill=tk.X, pady=2
         )
-        tk.Button(controls, text="Resetuj obszary", width=18, command=self._reset_regions).pack(
+
+        ttk.Button(controls, text="Dopasuj widok (Zoom)", width=24, command=self._reset_zoom).pack(
             fill=tk.X, pady=(12, 2)
         )
+        ttk.Button(controls, text="Resetuj obszary", width=24, command=self._reset_regions).pack(
+            fill=tk.X, pady=(2, 2)
+        )
 
-        footer = tk.Frame(controls)
-        footer.pack(fill=tk.X, pady=(18, 0))
-        tk.Button(footer, text="Zastosuj", width=18, command=self._apply).pack(fill=tk.X, pady=2)
-        tk.Button(
-            footer,
-            text="Automatycznie przytnij wszystkie",
-            width=18,
-            command=self._apply_auto_all,
-        ).pack(fill=tk.X, pady=2)
-        tk.Button(footer, text="Anuluj", width=18, command=self._cancel).pack(fill=tk.X, pady=2)
+        footer = ttk.Frame(controls, style="Panel.TFrame")
+        footer.pack(fill=tk.X, pady=(18, 0), side=tk.BOTTOM)
+        ttk.Button(footer, text="Zastosuj", width=24, command=self._apply).pack(fill=tk.X, pady=2)
+        ttk.Button(footer, text="Zastosuj do wszystkich (Auto)", width=24, command=self._apply_auto_all).pack(
+            fill=tk.X, pady=2
+        )
+        ttk.Button(footer, text="Anuluj", width=24, command=self._cancel).pack(fill=tk.X, pady=2)
 
-        status = tk.Label(container, textvariable=self.status_var, anchor="w")
+        status = ttk.Label(container, textvariable=self.status_var, style="Status.TLabel", anchor="w")
         status.grid(row=1, column=1, sticky="sew", padx=(12, 0), pady=(12, 0))
 
         container.columnconfigure(0, weight=1)
         container.rowconfigure(0, weight=1)
+
+    def _invalidate_cache(self, index: int | None = None) -> None:
+        if index is None:
+            self._extracted_np_cache.clear()
+        else:
+            self._extracted_np_cache.pop(index, None)
+        self._single_view_cache_key = None
+
+    def _invalidate_background_cache(self) -> None:
+        self._scan_bg_cache_key = None
+        self._single_view_cache_key = None
 
     def _current_scale(self) -> float:
         return self.base_scale * self.state.zoom
@@ -279,40 +395,61 @@ class ScanReviewEditor:
 
     def _sync_controls_from_selection(self) -> None:
         region = self.state.regions[self.state.selected_index]
+        self._syncing_controls = True
         self.margin_x_var.set(int(region.crop_margin_x or 0))
         self.margin_y_var.set(int(region.crop_margin_y or 0))
+        self._syncing_controls = False
 
-    def _render_base_image(self) -> np.ndarray:
-        rendered = self._display_image()
-        selected_region = self.state.regions[self.state.selected_index]
-        outer_quad = _expand_quad_margins(
-            selected_region.corners,
-            float(selected_region.crop_margin_x or 0),
-            float(selected_region.crop_margin_y or 0),
+    def _render(self, *, image: bool = True, overlays: bool = True) -> None:
+        if self.view_mode == "scan":
+            if image:
+                self._render_scan_background()
+            if overlays:
+                self._draw_scan_overlays()
+        else:
+            if image:
+                self._render_single_view_image()
+            if overlays:
+                self._draw_single_view_overlays()
+        self._update_status_labels()
+
+    def _update_status_labels(self) -> None:
+        selected = self.state.selected_index + 1
+        total = len(self.state.regions)
+        region = self.state.regions[self.state.selected_index]
+        self.selection_var.set(f"Zdjęcie: {selected} z {total}")
+
+        mode_str = "Pełny Skan" if self.view_mode == "scan" else "Pojedyncze Wycięcie"
+        info = (
+            f"Widok: {mode_str} | "
+            f"Margines X/Y: {region.crop_margin_x}px / {region.crop_margin_y}px. "
+            f"Zoom: {int(self.state.zoom * 100)}%."
         )
+        self.status_var.set(info)
 
-        inner = np.round(self._display_quad(selected_region.corners)).astype(np.int32)
-        outer = np.round(self._display_quad(outer_quad)).astype(np.int32)
-        overlay = rendered.copy()
-        ring_mask = np.zeros(rendered.shape[:2], dtype=np.uint8)
-        cv2.fillConvexPoly(ring_mask, outer, 255)
-        cv2.fillConvexPoly(ring_mask, inner, 0)
-        overlay[ring_mask > 0] = (0, 220, 255)
-        rendered = cv2.addWeighted(overlay, 0.5, rendered, 0.5, 0.0)
-        return rendered
+    def _render_scan_background(self) -> None:
+        cache_key = ("scan", round(self.state.zoom, 6))
+        if self._scan_bg_cache_key == cache_key and self.photo is not None:
+            return
 
-    def _render(self) -> None:
-        self.photo = _photo_image_from_bgr(self._render_base_image())
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, image=self.photo, anchor=tk.NW)
+        self.photo = _photo_image_from_bgr(self._display_image())
+        self._scan_bg_cache_key = cache_key
+
+        self.canvas.delete("background")
+        self.canvas.create_image(0, 0, image=self.photo, anchor=tk.NW, tags="background")
+        self.canvas.tag_lower("background")
         self.canvas.config(scrollregion=(0, 0, self.photo.width(), self.photo.height()))
+
+    def _draw_scan_overlays(self) -> None:
+        self.canvas.delete("overlay")
 
         for index, region in enumerate(self.state.regions):
             display_quad = self._display_quad(region.corners)
             points = [coord for point in display_quad for coord in point.tolist()]
-            color = "#00ff66" if index == self.state.selected_index else "#ffaa00"
-            width = 3 if index == self.state.selected_index else 2
-            self.canvas.create_polygon(points, outline=color, width=width, fill="", smooth=False)
+            is_selected = index == self.state.selected_index
+            color = THEME["selected_quad"] if is_selected else THEME["unselected_quad"]
+            width = 3 if is_selected else 2
+            self.canvas.create_polygon(points, outline=color, width=width, fill="", smooth=False, tags="overlay")
 
             outer_quad = _expand_quad_margins(
                 region.corners,
@@ -322,11 +459,12 @@ class ScanReviewEditor:
             outer_points = [coord for point in self._display_quad(outer_quad) for coord in point.tolist()]
             self.canvas.create_polygon(
                 outer_points,
-                outline="#00bfff" if index == self.state.selected_index else "#6688aa",
+                outline=THEME["margin_selected"] if is_selected else THEME["margin_unselected"],
                 width=2,
                 dash=(6, 4),
                 fill="",
                 smooth=False,
+                tags="overlay",
             )
 
             center = display_quad.mean(axis=0)
@@ -334,18 +472,97 @@ class ScanReviewEditor:
                 center[0],
                 center[1],
                 text=str(index + 1),
-                fill="#ff3333",
+                fill=THEME["text_index"],
                 font=("Segoe UI", 16, "bold"),
+                tags="overlay",
             )
 
-        selected = self.state.selected_index + 1
-        total = len(self.state.regions)
+    def _single_view_geometry_key(self) -> tuple:
         region = self.state.regions[self.state.selected_index]
-        self.selection_var.set(f"Zaznaczony obszar: {selected}/{total}")
-        self.status_var.set(
-            f"Margines X/Y: {region.crop_margin_x}px / {region.crop_margin_y}px. "
-            f"Zoom: {int(self.state.zoom * 100)}%. "
-            "Niebieski obszar pokazuje dodatkowy zapas wycinania."
+        return (
+            self.state.selected_index,
+            region.corners.tobytes(),
+            int(region.crop_margin_x or 0),
+            int(region.crop_margin_y or 0),
+        )
+
+    def _get_extracted_image(self, idx: int) -> np.ndarray:
+        if idx not in self._extracted_np_cache:
+            region = self.state.regions[idx]
+            self._extracted_np_cache[idx] = rectify_photo(
+                self.image,
+                region.corners,
+                margin=0,
+                crop_margin=(int(region.crop_margin_x or 0), int(region.crop_margin_y or 0)),
+            )
+        return self._extracted_np_cache[idx]
+
+    def _single_view_viewport(self) -> tuple[int, int]:
+        self.root.update_idletasks()
+        fallback_w = int(self.image.shape[1] * self.base_scale)
+        fallback_h = int(self.image.shape[0] * self.base_scale)
+        vp_w = max(self.canvas.winfo_width(), fallback_w, 1)
+        vp_h = max(self.canvas.winfo_height(), fallback_h, 1)
+        return vp_w, vp_h
+
+    def _center_single_view_scroll(self) -> None:
+        self.canvas.xview_moveto(0.0)
+        self.canvas.yview_moveto(0.0)
+
+    def _render_single_view_image(self) -> None:
+        if not self.state.regions:
+            return
+
+        cache_key = ("single", round(self.state.zoom, 6), self._single_view_geometry_key())
+        if self._single_view_cache_key == cache_key and self.photo is not None:
+            return
+
+        idx = self.state.selected_index
+        img_np = self._get_extracted_image(idx)
+
+        vp_w, vp_h = self._single_view_viewport()
+        self.canvas.config(scrollregion=(0, 0, vp_w, vp_h))
+
+        height, width = img_np.shape[:2]
+        padding = 60
+        fit_scale = min((vp_w - padding) / max(1, width), (vp_h - padding) / max(1, height))
+        scale = fit_scale * self.state.zoom
+
+        new_w = max(1, int(width * scale))
+        new_h = max(1, int(height * scale))
+
+        resized = cv2.resize(
+            img_np,
+            (new_w, new_h),
+            interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR,
+        )
+
+        self.photo = _photo_image_from_bgr(resized)
+        self._single_view_cache_key = cache_key
+        self._single_display_size = (new_w, new_h, vp_w, vp_h)
+
+        self.canvas.delete("background")
+        center_x, center_y = vp_w / 2, vp_h / 2
+        self.canvas.create_image(center_x, center_y, image=self.photo, anchor=tk.CENTER, tags="background")
+        self.canvas.tag_lower("background")
+        self._center_single_view_scroll()
+
+    def _draw_single_view_overlays(self) -> None:
+        self.canvas.delete("overlay")
+        if not self.state.regions or self.photo is None:
+            return
+
+        new_w, new_h, canvas_w, canvas_h = self._single_display_size
+        center_x, center_y = canvas_w / 2, canvas_h / 2
+        self.canvas.create_rectangle(
+            center_x - new_w / 2,
+            center_y - new_h / 2,
+            center_x + new_w / 2,
+            center_y + new_h / 2,
+            outline=THEME["margin_selected"],
+            width=2,
+            dash=(6, 4),
+            tags="overlay",
         )
 
     def _image_point_from_event(self, event) -> np.ndarray:
@@ -361,6 +578,11 @@ class ScanReviewEditor:
         return None
 
     def _on_mouse_down(self, event) -> None:
+        if self.view_mode == "single":
+            self._drag_mode = "pan"
+            self.canvas.scan_mark(event.x, event.y)
+            return
+
         point = self._image_point_from_event(event)
         selected = self._select_closest(point)
         if selected is not None:
@@ -368,7 +590,7 @@ class ScanReviewEditor:
             self._sync_controls_from_selection()
             self._drag_mode = "move_region"
             self._drag_start_image = point
-            self._render()
+            self._render(image=False, overlays=True)
             return
 
         self._drag_mode = "pan"
@@ -379,7 +601,7 @@ class ScanReviewEditor:
             self.canvas.scan_dragto(event.x, event.y, gain=1)
             return
 
-        if self._drag_mode != "move_region" or self._drag_start_image is None:
+        if self._drag_mode != "move_region" or self._drag_start_image is None or self.view_mode == "single":
             return
 
         current = self._image_point_from_event(event)
@@ -387,9 +609,12 @@ class ScanReviewEditor:
         region = self.state.regions[self.state.selected_index]
         region.corners = _translate_quad(region.corners, delta)
         self._drag_start_image = current
-        self._render()
+        self._invalidate_cache(self.state.selected_index)
+        self._render(image=False, overlays=True)
 
     def _on_mouse_up(self, _event) -> None:
+        if self._drag_mode == "move_region" and self.view_mode == "single":
+            self._render(image=True, overlays=True)
         self._drag_mode = None
         self._drag_start_image = None
 
@@ -402,20 +627,35 @@ class ScanReviewEditor:
         if focus_event is not None:
             canvas_x = self.canvas.canvasx(focus_event.x)
             canvas_y = self.canvas.canvasy(focus_event.y)
-            image_x = canvas_x / (self.base_scale * old_zoom)
-            image_y = canvas_y / (self.base_scale * old_zoom)
+
+            if self.view_mode == "scan":
+                image_x = canvas_x / (self.base_scale * old_zoom)
+                image_y = canvas_y / (self.base_scale * old_zoom)
+            else:
+                vp_w, vp_h = self._single_view_viewport()
+                image_x = (canvas_x - vp_w / 2) / old_zoom + vp_w / 2
+                image_y = (canvas_y - vp_h / 2) / old_zoom + vp_h / 2
         else:
             image_x = None
             image_y = None
 
         self.state.zoom = new_zoom
-        self._render()
+        self._invalidate_background_cache()
+        self._render(image=True, overlays=True)
 
         if image_x is not None and image_y is not None:
-            new_canvas_x = image_x * self.base_scale * new_zoom
-            new_canvas_y = image_y * self.base_scale * new_zoom
-            self.canvas.xview_moveto(max(0.0, (new_canvas_x - focus_event.x) / max(self.photo.width(), 1)))
-            self.canvas.yview_moveto(max(0.0, (new_canvas_y - focus_event.y) / max(self.photo.height(), 1)))
+            if self.view_mode == "scan":
+                new_canvas_x = image_x * self.base_scale * new_zoom
+                new_canvas_y = image_y * self.base_scale * new_zoom
+            else:
+                vp_w, vp_h = self._single_view_viewport()
+                new_canvas_x = (image_x - vp_w / 2) * new_zoom + vp_w / 2
+                new_canvas_y = (image_y - vp_h / 2) * new_zoom + vp_h / 2
+
+            cw = max(self.canvas.winfo_width(), 1)
+            ch = max(self.canvas.winfo_height(), 1)
+            self.canvas.xview_moveto(max(0.0, (new_canvas_x - focus_event.x) / cw))
+            self.canvas.yview_moveto(max(0.0, (new_canvas_y - focus_event.y) / ch))
 
     def _on_mouse_wheel(self, event) -> None:
         step = 1.1 if event.delta > 0 else 1.0 / 1.1
@@ -428,30 +668,88 @@ class ScanReviewEditor:
     def _reset_regions(self) -> None:
         self.state.regions = _clone_regions(self._initial_regions)
         self._sync_controls_from_selection()
-        self._render()
+        self._invalidate_cache()
+        self._invalidate_background_cache()
+        self._render(image=True, overlays=True)
 
     def _rotate_selected(self, angle_degrees: float) -> None:
         region = self.state.regions[self.state.selected_index]
-        region.corners = _rotate_quad(
-            region.corners,
-            angle_degrees,
-        )
-        self._render()
+        region.corners = _rotate_quad(region.corners, angle_degrees)
+        self._invalidate_cache(self.state.selected_index)
+        if self.view_mode == "single":
+            self._render(image=True, overlays=True)
+        else:
+            self._render(image=False, overlays=True)
 
     def _resize_selected(self, delta_width: float, delta_height: float) -> None:
         region = self.state.regions[self.state.selected_index]
         region.corners = _resize_quad(region.corners, delta_width=delta_width, delta_height=delta_height)
-        self._render()
+        self._invalidate_cache(self.state.selected_index)
+        if self.view_mode == "single":
+            self._render(image=True, overlays=True)
+        else:
+            self._render(image=False, overlays=True)
+
+    def _apply_margin_change(self, axis: str, value: str) -> None:
+        if self._syncing_controls:
+            return
+
+        region = self.state.regions[self.state.selected_index]
+        margin_value = int(float(value))
+        if axis == "x":
+            region.crop_margin_x = margin_value
+        else:
+            region.crop_margin_y = margin_value
+
+        self._invalidate_cache(self.state.selected_index)
+        self._update_status_labels()
+        self._render(image=False, overlays=True)
+        self._schedule_margin_render()
 
     def _on_margin_x_change(self, value: str) -> None:
-        region = self.state.regions[self.state.selected_index]
-        region.crop_margin_x = int(float(value))
-        self._render()
+        self._apply_margin_change("x", value)
 
     def _on_margin_y_change(self, value: str) -> None:
-        region = self.state.regions[self.state.selected_index]
-        region.crop_margin_y = int(float(value))
-        self._render()
+        self._apply_margin_change("y", value)
+
+    def _schedule_margin_render(self) -> None:
+        if self._margin_debounce_id is not None:
+            self.root.after_cancel(self._margin_debounce_id)
+        self._margin_debounce_id = self.root.after(MARGIN_DEBOUNCE_MS, self._debounced_margin_render)
+
+    def _flush_margin_render(self) -> None:
+        if self._margin_debounce_id is not None:
+            self.root.after_cancel(self._margin_debounce_id)
+            self._margin_debounce_id = None
+        if self.view_mode == "single":
+            self._render(image=True, overlays=True)
+
+    def _debounced_margin_render(self) -> None:
+        self._margin_debounce_id = None
+        if self.view_mode == "single":
+            self._render(image=True, overlays=True)
+
+    def _next_photo(self) -> None:
+        if self.state.selected_index < len(self.state.regions) - 1:
+            self.state.selected_index += 1
+            self._sync_controls_from_selection()
+            self._reset_zoom()
+            self._render(image=True, overlays=True)
+
+    def _prev_photo(self) -> None:
+        if self.state.selected_index > 0:
+            self.state.selected_index -= 1
+            self._sync_controls_from_selection()
+            self._reset_zoom()
+            self._render(image=True, overlays=True)
+
+    def _toggle_view(self) -> None:
+        self.view_mode = "single" if self.view_mode == "scan" else "scan"
+        self._reset_zoom()
+        if self.view_mode == "single":
+            self._invalidate_cache()
+            self._invalidate_background_cache()
+        self._render(image=True, overlays=True)
 
     def _reset_zoom(self) -> None:
         self._set_zoom(1.0)

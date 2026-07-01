@@ -29,9 +29,8 @@ def _source_padding(corners: np.ndarray, crop_margin: int) -> int:
 
     ordered = order_corners(corners)
     width, height = quad_output_size(ordered)
-    _, (_, _), angle = cv2.minAreaRect(ordered)
-    if width < height:
-        angle += 90.0
+    top_edge = ordered[1] - ordered[0]
+    angle = float(np.degrees(np.arctan2(top_edge[1], top_edge[0])))
 
     tilt = abs(angle) % 90.0
     if tilt > 45.0:
@@ -78,35 +77,29 @@ def affine_rectify(
     crop_margin: int | tuple[int, int] = 0,
 ) -> np.ndarray:
     ordered = order_corners(corners)
-    center, (width, height), angle = cv2.minAreaRect(ordered)
-
-    if width < height:
-        width, height = height, width
-        angle += 90.0
-
+    width, height = quad_output_size(ordered)
     margin_x, margin_y = _normalize_crop_margin(crop_margin)
-    width = max(int(round(width + 2 * margin_x)), 1)
-    height = max(int(round(height + 2 * margin_y)), 1)
+    out_w = max(int(round(width + 2 * margin_x)), 1)
+    out_h = max(int(round(height + 2 * margin_y)), 1)
 
-    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-    cosine = abs(matrix[0, 0])
-    sine = abs(matrix[0, 1])
-    bound_width = int(image.shape[1] * sine + image.shape[0] * cosine)
-    bound_height = int(image.shape[1] * cosine + image.shape[0] * sine)
-
-    matrix[0, 2] += bound_width / 2 - center[0]
-    matrix[1, 2] += bound_height / 2 - center[1]
-
-    rotated = cv2.warpAffine(
+    dst = np.array(
+        [
+            [margin_x, margin_y],
+            [margin_x + width - 1, margin_y],
+            [margin_x + width - 1, margin_y + height - 1],
+            [margin_x, margin_y + height - 1],
+        ],
+        dtype=np.float32,
+    )
+    matrix = cv2.getPerspectiveTransform(ordered.astype(np.float32), dst)
+    return cv2.warpPerspective(
         image,
         matrix,
-        (bound_width, bound_height),
+        (out_w, out_h),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(255, 255, 255),
     )
-    new_center = (bound_width / 2, bound_height / 2)
-    return cv2.getRectSubPix(rotated, (width, height), new_center)
 
 
 def rectify_photo(
@@ -153,7 +146,6 @@ def trim_white_border(
 
 
 def sort_quads_reading_order(quads: list[np.ndarray]) -> list[np.ndarray]:
-    """Sortuje zdjęcia jak przy czytaniu: rząd po rzędzie (góra-dół), a w rzędzie od lewej do prawej."""
     if len(quads) <= 1:
         return quads
 
